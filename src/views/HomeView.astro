@@ -9,6 +9,7 @@
  * 这样加一门语言不必复制页面，改一处布局也不会漏掉某个语种。
  */
 import Footer from '~/components/Footer.astro'
+import { Icon } from 'astro-icon/components'
 import RepoStars from '~/components/RepoStars.astro'
 import Sidebar from '~/components/Sidebar.astro'
 import ArtCard from '~/components/home/ArtCard.astro'
@@ -33,7 +34,7 @@ import BaseLayout from '~/layouts/BaseLayout.astro'
 import { siteArt as artBg, siteAvatar as avatar, siteSnapshots } from '~/utils/site-images'
 import { loadPosts } from '~/utils/posts'
 
-const { t, c, locale } = useI18n(Astro)
+const { t, c, locale, path } = useI18n(Astro)
 
 // 按当前语种取文章：有译文用译文，没有回落中文原文（见 utils/posts.ts）
 const posts = await loadPosts(locale)
@@ -101,6 +102,11 @@ const hotPool = posts.map((post) => ({
   {/* ── 移动：390 单栏，顶栏 + 底部 Tab Bar，无 Footer ──── */}
   <div class="flex w-full flex-col items-start gap-[14px] xl:hidden">
     <TopBar />
+    <a href={path('/extract')} class="glass flex min-h-[44px] w-full items-center gap-3 rounded-[18px] px-4 text-sm font-medium text-ink">
+      <Icon name="lucide:download" class="size-4 text-brand-ink" />
+      {t('nav.extract')}
+      <Icon name="lucide:arrow-right" class="ml-auto size-4 text-ink-soft" />
+    </a>
     {/* 大时钟移动端也放介绍卡上面（与桌面同一心智），脚本按 data-clock-digit 分组广播两处 */}
     <ClockCard />
     <GreetingCard avatar={avatar} compact />

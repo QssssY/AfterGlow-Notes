@@ -1,0 +1,285 @@
+---
+import { Icon } from 'astro-icon/components'
+import NavBar from '~/components/NavBar.astro'
+import Sidebar from '~/components/Sidebar.astro'
+import Footer from '~/components/Footer.astro'
+import { apiBase } from '~/config'
+import { useI18n } from '~/i18n'
+import BaseLayout from '~/layouts/BaseLayout.astro'
+
+const { t } = useI18n(Astro)
+const disabled = apiBase === null
+const messages = {
+  loading: t('extract.loading'), found: t('extract.found'), save: t('extract.save'),
+  image: t('extract.image'), video: t('extract.video'), cover: t('extract.cover'), live: t('extract.live'),
+  invalid: t('extract.invalid'), unsupported: t('extract.unsupported'), busy: t('extract.busy'),
+  failed: t('extract.failed'), network: t('extract.network'), browser: t('extract.browser'), timeout: t('extract.timeout'),
+  historyEmpty: t('extract.historyEmpty'), historyError: t('extract.historyError'), confirmClear: t('extract.confirmClear'),
+}
+---
+
+<BaseLayout title={t('nav.extract')} description={t('extract.platforms')}>
+  <div class="mb-6 hidden compact:xl:block"><NavBar /></div>
+  <div class="flex w-full items-start gap-12">
+    <div class="hidden w-[280px] shrink-0 classic:xl:block"><Sidebar /></div>
+    <section data-extractor data-api={apiBase} data-messages={JSON.stringify(messages)}
+      class="mx-auto w-full min-w-0 max-w-[840px]">
+      <header class="mb-7">
+        <h1 class="font-display text-[32px] font-semibold text-ink sm:text-[40px]">{t('nav.extract')}</h1>
+        <p class="mt-2 text-sm leading-relaxed text-ink-soft">{t('extract.platforms')}</p>
+      </header>
+
+      <form class="glass rounded-[22px] p-5 sm:p-7">
+        <label for="share-message" class="mb-3 flex items-center gap-2 text-sm font-medium text-ink">
+          <Icon name="lucide:link" class="size-4 text-brand-ink" />{t('extract.label')}
+        </label>
+        <textarea id="share-message" required disabled={disabled} maxlength="8000" rows="3" autocomplete="off"
+          spellcheck="false" placeholder={t('extract.placeholder')}
+          class="block w-full resize-y rounded-[14px] border border-hairline bg-cream p-4 text-base leading-relaxed text-ink placeholder:text-ink-muted focus:outline-2 focus:outline-brand"></textarea>
+        <div class="mt-4 flex flex-wrap items-center gap-4">
+          <button type="submit" disabled={disabled} class="flex min-h-11 items-center gap-2 rounded-full bg-btn-dark px-5 text-sm font-medium text-white disabled:opacity-50">
+            <Icon name="lucide:scan-line" class="size-4" />{t('extract.submit')}
+          </button>
+          <button type="button" data-history-toggle aria-controls="extract-history" aria-expanded="false"
+            class="flex min-h-11 items-center gap-2 rounded-full px-3 text-sm font-medium text-brand-ink hover:bg-fire-tint">
+            <Icon name="lucide:history" class="size-4" />{t('extract.history')}
+          </button>
+          <p role="status" aria-live="polite" class="flex-1 text-sm text-ink-soft">{disabled && t('extract.offline')}</p>
+        </div>
+      </form>
+
+      <section id="extract-history" hidden class="mt-6">
+        <div class="flex flex-wrap items-center justify-between gap-x-3">
+          <h2 class="text-lg font-semibold text-ink">{t('extract.historyTitle')}</h2>
+          <button type="button" data-history-clear hidden
+            class="min-h-11 rounded-full px-3 text-sm font-medium text-brand-ink hover:bg-fire-tint">
+            <Icon name="lucide:trash-2" class="me-2 inline size-4" />{t('extract.clearHistory')}
+          </button>
+        </div>
+        <p class="mt-1 text-sm text-ink-soft">{t('extract.historyPrivacy')}</p>
+        <p data-history-status role="status" class="mt-2 text-sm text-ink-soft"></p>
+        <ol data-history-list class="mt-2 max-h-[48vh] overflow-y-auto divide-y divide-hairline"></ol>
+      </section>
+
+      <section data-result hidden class="mt-8">
+        <h2 data-title class="text-xl font-semibold wrap-anywhere text-ink"></h2>
+        <p data-author class="mt-1 text-sm wrap-anywhere text-ink-soft"></p>
+        <ul data-files class="mt-3 divide-y divide-hairline border-y border-hairline"></ul>
+      </section>
+      <template>
+        <li class="flex min-h-[64px] flex-wrap items-center gap-3 py-3">
+          <img hidden loading="lazy" alt="" width="64" height="64" class="size-16 rounded-[10px] bg-fire-tint object-contain" />
+          <span data-item-label class="min-w-0 flex-1 font-medium text-ink"></span>
+          <a download target="_blank" rel="noopener" data-astro-reload data-astro-prefetch="false"
+            class="flex min-h-11 items-center gap-2 rounded-full px-4 text-sm font-medium text-brand-ink hover:bg-fire-tint">
+            <Icon name="lucide:download" class="size-4" />{t('extract.save')}
+          </a>
+          <video hidden controls playsinline preload="none"
+            class="aspect-video max-h-[65vh] w-full rounded-[12px] bg-black object-contain"></video>
+          <p data-preview-error hidden role="status" class="w-full text-sm text-ink-soft">{t('extract.previewError')}</p>
+        </li>
+      </template>
+    </section>
+  </div>
+  <div class="mt-12 hidden xl:block"><Footer /></div>
+</BaseLayout>
+
+<script>
+  import { extractHistory, type ExtractHistoryEntry } from '~/utils/extract-history'
+
+  document.addEventListener('astro:page-load', () => {
+    const root = document.querySelector<HTMLElement>('[data-extractor]')
+    if (!root) return
+    const msg: Record<string, string> = JSON.parse(root.dataset.messages!)
+    const form = root.querySelector('form')!
+    const field = form.querySelector('textarea')!
+    const status = form.querySelector<HTMLElement>('[role=status]')!
+    const result = root.querySelector<HTMLElement>('[data-result]')!
+    const list = result.querySelector('ul')!
+    const template = root.querySelector('template')!
+    const toggle = form.querySelector<HTMLButtonElement>('[data-history-toggle]')!
+    const historyPanel = root.querySelector<HTMLElement>('#extract-history')!
+    const historyList = historyPanel.querySelector('ol')!
+    const historyStatus = historyPanel.querySelector('[data-history-status]')!
+    const clear = historyPanel.querySelector<HTMLButtonElement>('[data-history-clear]')!
+    // Other tabs only receive an invalidation. Records never leave IndexedDB to sync.
+    const changes = typeof BroadcastChannel === 'function' ? new BroadcastChannel('afterglow-extract-history') : null
+    let pending: AbortController | undefined
+
+    function renderHistory(entries: ExtractHistoryEntry[]) {
+      clear.hidden = entries.length === 0
+      historyStatus.textContent = entries.length ? '' : msg.historyEmpty!
+      historyList.replaceChildren(...entries.map(({ source, title, author }) => {
+        const row = document.createElement('li')
+        const replay = document.createElement('button')
+        replay.type = 'button'
+        replay.disabled = field.disabled
+        replay.className = 'w-full min-h-11 py-2 text-start hover:text-brand-ink'
+        const text = document.createElement('span')
+        text.className = 'block line-clamp-2 wrap-anywhere text-sm font-medium'
+        text.textContent = title || source
+        const byline = document.createElement('span')
+        byline.className = 'block text-xs text-ink-soft'
+        byline.textContent = [author, new URL(source).hostname].filter(Boolean).join(' · ')
+        replay.append(text, byline)
+        replay.addEventListener('click', () => {
+          historyPanel.hidden = true
+          toggle.setAttribute('aria-expanded', 'false')
+          field.value = source
+          field.focus()
+          form.requestSubmit()
+        })
+        row.append(replay)
+        return row
+      }))
+    }
+
+    async function refreshHistory() {
+      if (historyPanel.hidden) return
+      try {
+        renderHistory(await extractHistory())
+      } catch {
+        historyList.replaceChildren()
+        clear.hidden = true
+        historyStatus.textContent = msg.historyError!
+      }
+    }
+
+    changes?.addEventListener('message', refreshHistory)
+    const onVisible = () => { if (!document.hidden) void refreshHistory() }
+    document.addEventListener('visibilitychange', onVisible)
+    document.addEventListener('astro:before-swap', () => {
+      changes?.close()
+      document.removeEventListener('visibilitychange', onVisible)
+    }, { once: true })
+
+    toggle.addEventListener('click', () => {
+      historyPanel.hidden = !historyPanel.hidden
+      toggle.setAttribute('aria-expanded', String(!historyPanel.hidden))
+      void refreshHistory()
+    })
+    clear.addEventListener('click', async () => {
+      if (!window.confirm(msg.confirmClear)) return
+      try {
+        renderHistory(await extractHistory('clear'))
+        changes?.postMessage(null)
+        toggle.focus()
+      } catch {
+        historyStatus.textContent = msg.historyError!
+      }
+    })
+
+    // A static-only site can still read and clear this browser's existing records.
+    if (root.dataset.api === undefined) return
+    const endpoint = root.dataset.api + '/api/extract'
+
+    function reset() {
+      pending?.abort()
+      status.textContent = ''
+      result.hidden = true
+      for (const video of list.querySelectorAll<HTMLVideoElement>('video[src]')) {
+        video.pause()
+        video.removeAttribute('src')
+        video.load()
+      }
+      list.replaceChildren()
+      form.removeAttribute('aria-busy')
+    }
+
+    // Pasting a second share replaces the first post and cancels its in-flight request.
+    field.addEventListener('paste', (event) => {
+      const text = event.clipboardData?.getData('text/plain')
+      if (!text) return
+      event.preventDefault()
+      field.value = text.trim()
+      form.requestSubmit()
+    })
+    field.addEventListener('input', (event) => {
+      reset()
+      if (event instanceof InputEvent && event.inputType === 'insertFromPaste') form.requestSubmit()
+    })
+    document.addEventListener('astro:before-swap', reset, { once: true })
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault()
+      reset()
+      // Send only the current share URL, even when the clipboard contains a full message.
+      const source = field.value.match(/https?\\?:\/\/[^\s<>"，。；、！？【】（）《》「」]+/i)?.[0]
+        .replace(/^(https?)\\:/i, '$1:').replace(/[.,;!?)'\]}]+$/, '')
+      if (!source) {
+        status.textContent = msg.invalid!
+        return
+      }
+      const controller = new AbortController()
+      pending = controller
+      status.textContent = msg.loading!
+      form.setAttribute('aria-busy', 'true')
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: source }), signal: controller.signal, credentials: 'omit',
+        })
+        if (!res.ok) {
+          const key = ({ 400: 'invalid', 422: 'unsupported', 429: 'busy', 502: 'failed', 504: 'timeout' } as Record<number, string>)[res.status]
+          const reason = res.status === 503 ? (await res.json()).error : ''
+          if (controller.signal.aborted) return
+          status.textContent = msg[reason === 'desktop_unavailable' ? 'browser' : (key ?? 'network')]!
+          return
+        }
+        const data = await res.json()
+        if (controller.signal.aborted) return
+        const files = document.createDocumentFragment()
+        const mediaPath = endpoint + '/' + encodeURIComponent(data.id) + '/'
+        const cover = data.items.findIndex((item: { kind: string }) => item.kind === 'cover')
+        for (const [index, item] of data.items.entries()) {
+          const li = template.content.firstElementChild!.cloneNode(true) as HTMLLIElement
+          const href = mediaPath + index
+          const label = msg[item.kind]!.replace('{n}', String(item.number))
+          li.querySelector('[data-item-label]')!.textContent = label
+          const a = li.querySelector('a')!
+          a.href = href
+          a.setAttribute('aria-label', msg.save + ' · ' + label)
+          const video = li.querySelector('video')!
+          if (item.kind === 'video' || item.kind === 'live') {
+            video.hidden = false
+            video.setAttribute('aria-label', [label, data.title].filter(Boolean).join(' · '))
+            if (item.kind === 'video' && cover >= 0) video.poster = mediaPath + cover + '?preview=1'
+            video.addEventListener('error', () => {
+              if (video.hasAttribute('src')) li.querySelector<HTMLElement>('[data-preview-error]')!.hidden = false
+            })
+            video.addEventListener('play', () => {
+              for (const other of list.querySelectorAll('video')) {
+                if (other !== video && !other.paused) other.pause()
+              }
+            })
+            video.src = href + '?preview=1'
+          } else {
+            video.remove()
+            const img = li.querySelector('img')!
+            img.src = href + '?preview=1'
+            img.hidden = false
+          }
+          files.append(li)
+        }
+        list.replaceChildren(files)
+        result.querySelector('[data-title]')!.textContent = data.title
+        result.querySelector('[data-author]')!.textContent = data.author
+        result.hidden = false
+        status.textContent = msg.found!.replace('{n}', String(data.items.length))
+        // Storage permissions are independent of a successful media download.
+        try {
+          const entries = await extractHistory({ source: data.source, title: data.title, author: data.author })
+          if (controller.signal.aborted) return
+          changes?.postMessage(null)
+          if (!historyPanel.hidden) renderHistory(entries)
+        } catch {
+          historyStatus.textContent = msg.historyError!
+        }
+      } catch {
+        if (!controller.signal.aborted) status.textContent = msg.network!
+      } finally {
+        if (pending === controller) form.removeAttribute('aria-busy')
+      }
+    })
+  })
+</script>

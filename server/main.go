@@ -143,6 +143,7 @@ func main() {
 	mux.HandleFunc("/api/online", s.cors(s.handleOnline))
 	mux.HandleFunc("/api/hot", s.cors(s.handleHot))
 	mux.HandleFunc("/api/github", s.cors(s.handleGithub))
+	newExtractor().register(mux, s)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte("ok"))
 	})

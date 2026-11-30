@@ -65,6 +65,7 @@ export const navConfig = [
   { key: 'music', icon: 'disc-3', href: '/my-music', match: ['/my-music'] },
   { key: 'about', icon: 'circle-user', href: '/about', match: ['/about'] },
   { key: 'share', icon: 'share-2', href: '/share', match: ['/share'] },
+  { key: 'extract', icon: 'download', href: '/extract', match: ['/extract'] },
   { key: 'blogroll', icon: 'bookmark', href: '/blogroll', match: ['/blogroll'] },
 ] as const
 

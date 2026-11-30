@@ -1,0 +1,11 @@
+---
+import type { GetStaticPaths } from 'astro'
+import { prefixedLocales } from '~/i18n/locales'
+import ExtractView from '~/views/ExtractView.astro'
+
+/** Generate the extractor for each prefixed language. */
+export const getStaticPaths = (() =>
+  prefixedLocales.map((locale) => ({ params: { locale } }))) satisfies GetStaticPaths
+---
+
+<ExtractView />
