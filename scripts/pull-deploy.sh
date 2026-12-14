@@ -9,20 +9,20 @@ STAMP=$ROOT/.deploy-stamp
 
 # 元数据走 api.github.com：小 JSON，跨境拥塞下也通畅
 meta=$(curl -fsS --max-time 30 "$API" 2>/dev/null) || exit 0
-read -r updated dist_url blog_url <<<"$(python3 -c '
+read -r updated dist_url blog_url server_url <<<"$(python3 -c '
 import json, sys
 r = json.loads(sys.argv[1])
 urls = {a["name"]: a["browser_download_url"] for a in r.get("assets", [])}
-print(r.get("updated_at", ""), urls.get("dist.tgz", ""), urls.get("blog.tgz", ""))
+print(r.get("updated_at", ""), urls.get("dist.tgz", ""), urls.get("blog.tgz", ""), urls.get("afterglow-server", ""))
 ' "$meta")"
-[ -n "$dist_url" ] && [ -n "$blog_url" ] || exit 0
+[ -n "$dist_url" ] && [ -n "$blog_url" ] && [ -n "$server_url" ] || exit 0
 if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$updated" ]; then exit 0; fi
 
 echo "[$(date '+%F %T')] 发现新产物（$updated），开始下载"
 # 断点续传只对同一 Release 有效：换了 Release 先清半成品 ——
 # 不同版本的 tgz 字节不同，旧半成品续上新字节会拼出校验必死的坏包
 if [ ! -f /tmp/pull-release ] || [ "$(cat /tmp/pull-release)" != "$updated" ]; then
-  rm -f /tmp/pull-blog.tgz /tmp/pull-dist.tgz
+  rm -f /tmp/pull-blog.tgz /tmp/pull-dist.tgz /tmp/pull-afterglow-server
   echo "$updated" > /tmp/pull-release
 fi
 # 资产下载走 objects.githubusercontent.com —— 跨境拥塞重灾区。
@@ -43,16 +43,24 @@ dl() {
     --retry 5 --retry-all-errors -o "$2" "$1" && return 0
   tar -tzf "$2" >/dev/null 2>&1
 }
-# 两个都要下：别用 `! dl a || ! dl b`——第一个失败就短路，第二个这一轮根本不会尝试
+dl_server() {
+  curl -fsSL -C - --speed-limit 2048 --speed-time 60 --max-time 1800 \
+    --retry 5 --retry-all-errors -o "$2" "$1" && return 0
+  chmod +x "$2" 2>/dev/null && "$2" -h >/dev/null 2>&1
+}
+# 三个产物都要下：首个失败时也继续尝试剩余文件，留给下一轮断点续传
 ok=0
 dl "$blog_url" /tmp/pull-blog.tgz || ok=1
 dl "$dist_url" /tmp/pull-dist.tgz || ok=1
+dl_server "$server_url" /tmp/pull-afterglow-server || ok=1
 if [ $ok -ne 0 ]; then
   echo "[$(date '+%F %T')] 下载未完成（跨境拥塞），下一轮再试"
   exit 0
 fi
 tar -tzf /tmp/pull-blog.tgz >/dev/null 2>&1 || { echo "blog.tgz 校验失败"; exit 0; }
 tar -tzf /tmp/pull-dist.tgz >/dev/null 2>&1 || { echo "dist.tgz 校验失败"; exit 0; }
+chmod +x /tmp/pull-afterglow-server
+/tmp/pull-afterglow-server -h >/dev/null 2>&1 || { echo "afterglow-server 校验失败"; exit 0; }
 
 set -e
 mkdir -p $ROOT/blog
@@ -79,8 +87,34 @@ rm -rf $ROOT/dist.prev
 [ -d $ROOT/dist ] && mv $ROOT/dist $ROOT/dist.prev || true
 mv $ROOT/dist.new $ROOT/dist
 # 服务以 afterglow 账号跑（deploy-setup.sh 建的）：解出来的文件交回给它，管理台才写得动
-id -u afterglow >/dev/null 2>&1 && chown -R afterglow:afterglow $ROOT/blog $ROOT/dist || true
-systemctl restart afterglow
+id -u afterglow >/dev/null 2>&1 && chown -R afterglow:afterglow $ROOT/blog $ROOT/dist
+install -m 0755 -o afterglow -g afterglow /tmp/pull-afterglow-server "$ROOT/afterglow-server.new"
+cp -p "$ROOT/afterglow-server" "$ROOT/afterglow-server.rollback"
+mv -f "$ROOT/afterglow-server.new" "$ROOT/afterglow-server"
+restart_failed=0
+systemctl restart afterglow || restart_failed=1
+healthy=0
+if [ "$restart_failed" -eq 0 ]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/healthz; then
+      healthy=1
+      break
+    fi
+    sleep 2
+  done
+fi
+if [ "$healthy" -eq 0 ]; then
+  echo "[$(date '+%F %T')] 服务健康检查失败，恢复上一版 Go 服务与站点"
+  mv -f "$ROOT/afterglow-server.rollback" "$ROOT/afterglow-server"
+  if [ -d "$ROOT/dist.prev" ]; then
+    mv "$ROOT/dist" "$ROOT/dist.failed"
+    mv "$ROOT/dist.prev" "$ROOT/dist"
+    rm -rf "$ROOT/dist.failed"
+  fi
+  systemctl restart afterglow
+  exit 1
+fi
+rm -f "$ROOT/afterglow-server.rollback"
 echo "$updated" > $STAMP
-rm -f /tmp/pull-blog.tgz /tmp/pull-dist.tgz
+rm -f /tmp/pull-blog.tgz /tmp/pull-dist.tgz /tmp/pull-afterglow-server
 echo "[$(date '+%F %T')] 部署完成"

@@ -93,6 +93,7 @@ const messages = {
     const msg: Record<string, string> = JSON.parse(root.dataset.messages!)
     const form = root.querySelector('form')!
     const field = form.querySelector('textarea')!
+    const submit = form.querySelector<HTMLButtonElement>('button[type=submit]')!
     const status = form.querySelector<HTMLElement>('[role=status]')!
     const result = root.querySelector<HTMLElement>('[data-result]')!
     const list = result.querySelector('ul')!
@@ -104,6 +105,7 @@ const messages = {
     const clear = historyPanel.querySelector<HTMLButtonElement>('[data-history-clear]')!
     // Other tabs only receive an invalidation. Records never leave IndexedDB to sync.
     const changes = typeof BroadcastChannel === 'function' ? new BroadcastChannel('afterglow-extract-history') : null
+    const pendingKey = 'afterglow-extract-pending'
     let pending: AbortController | undefined
 
     function renderHistory(entries: ExtractHistoryEntry[]) {
@@ -175,6 +177,7 @@ const messages = {
 
     function reset() {
       pending?.abort()
+      submit.disabled = false
       status.textContent = ''
       result.hidden = true
       for (const video of list.querySelectorAll<HTMLVideoElement>('video[src]')) {
@@ -196,16 +199,86 @@ const messages = {
     })
     field.addEventListener('input', (event) => {
       reset()
+      sessionStorage.removeItem(pendingKey)
       if (event instanceof InputEvent && event.inputType === 'insertFromPaste') form.requestSubmit()
     })
     document.addEventListener('astro:before-swap', reset, { once: true })
+
+    async function submitExtraction(source: string, requestId: string, signal: AbortSignal) {
+      const body = JSON.stringify({ text: source, requestId })
+      let retryDelay = 1000
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          const response = await fetch(endpoint, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body, signal, credentials: 'omit',
+          })
+          if (!response.ok) return { response, acknowledgement: null }
+          try {
+            return { response, acknowledgement: await response.json() }
+          } catch (error) {
+            if (signal.aborted || attempt === 5) throw error
+          }
+        } catch (error) {
+          if (signal.aborted || attempt === 5) throw error
+        }
+        await new Promise(resolve => setTimeout(resolve, retryDelay))
+        retryDelay = Math.min(retryDelay * 2, 8000)
+      }
+      throw new Error('extraction submission failed')
+    }
+
+    async function waitForExtraction(jobId: string, source: string, requestId: string, signal: AbortSignal) {
+      let retryDelay = 500
+      let pollDelay = 500
+      while (!signal.aborted) {
+        let response: Response
+        try {
+          response = await fetch(endpoint + '/' + encodeURIComponent(jobId), {
+            signal, credentials: 'omit',
+          })
+        } catch (error) {
+          if (signal.aborted) throw error
+          await new Promise(resolve => setTimeout(resolve, retryDelay))
+          retryDelay = Math.min(retryDelay * 2, 8000)
+          continue
+        }
+        if (response.status === 404) {
+          // A service restart drops in-memory jobs. Re-submit the same idempotent request once.
+          const resubmitted = await submitExtraction(source, requestId, signal)
+          const nextJobId = resubmitted.acknowledgement?.job
+          if (!resubmitted.response.ok || typeof nextJobId !== 'string') throw new Error('extraction:missing_job')
+          jobId = nextJobId
+          retryDelay = 500
+          continue
+        }
+        if (!response.ok) {
+          throw new Error('extraction:service_error')
+        }
+        let job
+        try {
+          job = await response.json()
+        } catch (error) {
+          if (signal.aborted) throw error
+          await new Promise(resolve => setTimeout(resolve, retryDelay))
+          retryDelay = Math.min(retryDelay * 2, 8000)
+          continue
+        }
+        if (job.status === 'complete') return job.result
+        if (job.status === 'failed') throw new Error('extraction:' + job.error)
+        await new Promise(resolve => setTimeout(resolve, pollDelay))
+        pollDelay = Math.min(pollDelay * 1.5, 3000)
+        retryDelay = 500
+      }
+      return null
+    }
 
     form.addEventListener('submit', async (event) => {
       event.preventDefault()
       reset()
       // Send only the current share URL, even when the clipboard contains a full message.
       const source = field.value.match(/https?\\?:\/\/[^\s<>"，。；、！？【】（）《》「」]+/i)?.[0]
-        .replace(/^(https?)\\:/i, '$1:').replace(/[.,;!?)'\]}]+$/, '')
+        ?.replace(/^(https?)\\:/i, '$1:').replace(/[.,;!?)'\]}]+$/, '')
       if (!source) {
         status.textContent = msg.invalid!
         return
@@ -214,20 +287,31 @@ const messages = {
       pending = controller
       status.textContent = msg.loading!
       form.setAttribute('aria-busy', 'true')
+      submit.disabled = true
+      let keepForResume = true
       try {
-        const res = await fetch(endpoint, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: source }), signal: controller.signal, credentials: 'omit',
-        })
+        const previous = sessionStorage.getItem(pendingKey)
+        const saved = previous ? JSON.parse(previous) : null
+        const requestId = saved?.source === source ? saved.requestId : Array.from(
+            crypto.getRandomValues(new Uint8Array(16)),
+            byte => byte.toString(16).padStart(2, '0'),
+          ).join('')
+        sessionStorage.setItem(pendingKey, JSON.stringify({ source, requestId }))
+        const submission = await submitExtraction(source, requestId, controller.signal)
+        if (controller.signal.aborted) return
+        const res = submission.response
         if (!res.ok) {
-          const key = ({ 400: 'invalid', 422: 'unsupported', 429: 'busy', 502: 'failed', 504: 'timeout' } as Record<number, string>)[res.status]
-          const reason = res.status === 503 ? (await res.json()).error : ''
-          if (controller.signal.aborted) return
-          status.textContent = msg[reason === 'desktop_unavailable' ? 'browser' : (key ?? 'network')]!
+          keepForResume = false
+          const key = ({ 400: 'invalid', 422: 'unsupported', 429: 'busy' } as Record<number, string>)[res.status]
+          status.textContent = msg[key ?? 'network']!
           return
         }
-        const data = await res.json()
+        const jobId = submission.acknowledgement?.job
+        if (typeof jobId !== 'string') throw new Error('extraction submission failed')
+        const data = await waitForExtraction(jobId, source, requestId, controller.signal)
+        keepForResume = false
         if (controller.signal.aborted) return
+        if (!data) return
         const files = document.createDocumentFragment()
         const mediaPath = endpoint + '/' + encodeURIComponent(data.id) + '/'
         const cover = data.items.findIndex((item: { kind: string }) => item.kind === 'cover')
@@ -275,11 +359,33 @@ const messages = {
         } catch {
           historyStatus.textContent = msg.historyError!
         }
-      } catch {
-        if (!controller.signal.aborted) status.textContent = msg.network!
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          const failure = error instanceof Error ? error.message : ''
+          const reason = failure.startsWith('extraction:') ? failure.slice('extraction:'.length) : ''
+          if (reason && reason !== 'service_error') keepForResume = false
+          const key = reason === 'desktop_unavailable' ? 'browser'
+            : reason === 'timeout' ? 'timeout'
+              : reason === 'media_unavailable' || reason === 'service_error' ? 'failed' : 'network'
+          status.textContent = msg[key]!
+        }
       } finally {
-        if (pending === controller) form.removeAttribute('aria-busy')
+        if (pending === controller) {
+          if (!controller.signal.aborted && !keepForResume) sessionStorage.removeItem(pendingKey)
+          form.removeAttribute('aria-busy')
+          submit.disabled = false
+        }
       }
     })
+
+    const saved = sessionStorage.getItem(pendingKey)
+    if (saved) {
+      const request = JSON.parse(saved)
+      if (typeof request.source !== 'string' || !/^[a-f0-9]{32}$/.test(request.requestId)) {
+        throw new Error('invalid saved extraction request')
+      }
+      field.value = request.source
+      form.requestSubmit()
+    }
   })
 </script>

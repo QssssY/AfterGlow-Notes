@@ -26,6 +26,16 @@ import (
 var shareLink = regexp.MustCompile(`(?i)https?\\?://[^\s<>"，。；、！？【】（）《》「」]+`)
 var filenameUnsafe = regexp.MustCompile(`[[:cntrl:]<>:"/\\|?*]+`)
 var singleByteRange = regexp.MustCompile(`^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$`)
+var extractionRequestID = regexp.MustCompile(`^[A-Za-z0-9-]{16,64}$`)
+
+const (
+	extractorWorkers      = 4
+	extractorCapacity     = 36
+	extractorJobLimit     = 128
+	extractorJobLifetime  = 15 * time.Minute
+	extractionCacheLife   = 5 * time.Minute
+	extractorParseTimeout = 50 * time.Second
+)
 
 func init() {
 	// Current Kuaishou app links can redirect to this official mobile share host.
@@ -50,26 +60,62 @@ type downloadTicket struct {
 	timer   *time.Timer
 }
 
+type extractionRequest struct {
+	id   string
+	link string
+}
+
+type cachedExtraction struct {
+	title   string
+	author  string
+	referer string
+	items   []extractedItem
+	expires time.Time
+}
+
+type extractionResult struct {
+	ID     string          `json:"id"`
+	Source string          `json:"source"`
+	Title  string          `json:"title"`
+	Author string          `json:"author"`
+	Items  []extractedItem `json:"items"`
+}
+
+type extractionJob struct {
+	requestID string
+	link      string
+	status    string
+	error     string
+	result    *extractionResult
+	expires   time.Time
+}
+
 // Only a recent parse can issue a download. Share links and CDN URLs stay in memory.
 type extractor struct {
 	parse       func(context.Context, string) (*parser.VideoParseInfo, error)
 	mediaClient func([]string) *http.Client
 	parsing     chan struct{}
+	admitted    chan struct{}
 	downloads   chan struct{}
 	mu          sync.Mutex
 	results     map[string]downloadTicket
+	jobs        map[string]*extractionJob
+	cache       map[string]cachedExtraction
 }
 
 func newExtractor() *extractor {
 	return &extractor{
 		parse: parsePublicPost, mediaClient: parser.NewMediaClient,
-		parsing: make(chan struct{}, 4), downloads: make(chan struct{}, 12),
-		results: make(map[string]downloadTicket),
+		parsing: make(chan struct{}, extractorWorkers), admitted: make(chan struct{}, extractorCapacity),
+		downloads: make(chan struct{}, 12),
+		results:   make(map[string]downloadTicket), jobs: make(map[string]*extractionJob),
+		cache: make(map[string]cachedExtraction),
 	}
 }
 
 func (e *extractor) register(mux *http.ServeMux, s *server) {
 	mux.HandleFunc("/api/extract", s.cors(e.extract))
+	mux.HandleFunc("/api/extract/{id}", s.cors(e.job))
 	mux.HandleFunc("/api/extract/{id}/{index}", s.cors(e.download))
 }
 
@@ -107,7 +153,8 @@ func (e *extractor) extract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Text string `json:"text"`
+		Text      string `json:"text"`
+		RequestID string `json:"requestId"`
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<10))
 	if err != nil || json.Unmarshal(raw, &input) != nil {
@@ -120,41 +167,198 @@ func (e *extractor) extract(w http.ResponseWriter, r *http.Request) {
 		link = link[:schemeEnd-1] + link[schemeEnd:]
 	}
 	if link == "" {
-		fail(w, 400, "missing link")
+		fail(w, http.StatusBadRequest, "missing link")
 		return
 	}
 	if !parser.IsSupportedShareURL(link) {
-		fail(w, 422, "unsupported link")
+		fail(w, http.StatusUnprocessableEntity, "unsupported link")
 		return
+	}
+	if input.RequestID == "" {
+		e.extractLegacy(w, r, link)
+		return
+	}
+	if !extractionRequestID.MatchString(input.RequestID) {
+		fail(w, 400, "invalid request id")
+		return
+	}
+	// A client retry reuses its request ID, so a lost POST response does not start a second parse.
+	e.mu.Lock()
+	e.expireJobsLocked(time.Now())
+	for id, job := range e.jobs {
+		if job.requestID == input.RequestID {
+			e.mu.Unlock()
+			writeJSON(w, http.StatusAccepted, map[string]string{"job": id})
+			return
+		}
+		if job.link == link && (job.status == "pending" || job.status == "running") {
+			e.mu.Unlock()
+			writeJSON(w, http.StatusAccepted, map[string]string{"job": id})
+			return
+		}
+	}
+	if len(e.admitted) == cap(e.admitted) {
+		e.mu.Unlock()
+		fail(w, http.StatusTooManyRequests, "busy")
+		return
+	}
+	e.makeRoomForJobLocked()
+	if len(e.jobs) >= extractorJobLimit {
+		e.mu.Unlock()
+		fail(w, http.StatusTooManyRequests, "busy")
+		return
+	}
+	select {
+	case e.admitted <- struct{}{}:
+	default:
+		e.mu.Unlock()
+		fail(w, http.StatusTooManyRequests, "busy")
+		return
+	}
+	id := rand.Text()
+	job := &extractionJob{requestID: input.RequestID, link: link, status: "pending"}
+	e.jobs[id] = job
+	e.mu.Unlock()
+	if cached, ok := e.cachedExtraction(link, time.Now()); ok {
+		if result, failure := e.issueResult(link, cached); failure == "" {
+			e.finishJob(id, result, "")
+			<-e.admitted
+			writeJSON(w, http.StatusAccepted, map[string]string{"job": id})
+			return
+		}
+	}
+	go e.runExtraction(extractionRequest{id: id, link: link})
+	writeJSON(w, http.StatusAccepted, map[string]string{"job": id})
+}
+
+func (e *extractor) extractLegacy(w http.ResponseWriter, r *http.Request, link string) {
+	source, _ := url.Parse(link)
+	if !isShortXiaohongshu(source) {
+		if cached, ok := e.cachedExtraction(link, time.Now()); ok {
+			if result, failure := e.issueResult(link, cached); failure == "" {
+				writeJSON(w, http.StatusOK, result)
+				return
+			}
+		}
 	}
 	select {
 	case e.parsing <- struct{}{}:
 		defer func() { <-e.parsing }()
 	default:
-		fail(w, 429, "busy")
+		fail(w, http.StatusTooManyRequests, "busy")
 		return
 	}
-	// Leave time to return a readable error before the server's 30s write deadline.
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
+	result, failure := e.extractLink(ctx, link)
+	switch failure {
+	case "":
+		writeJSON(w, http.StatusOK, result)
+	case "desktop_unavailable":
+		fail(w, http.StatusServiceUnavailable, failure)
+	case "timeout":
+		fail(w, http.StatusGatewayTimeout, "upstream timeout")
+	default:
+		fail(w, http.StatusBadGateway, "media unavailable")
+	}
+}
+
+func (e *extractor) job(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		fail(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	e.mu.Lock()
+	e.expireJobsLocked(time.Now())
+	job, ok := e.jobs[r.PathValue("id")]
+	if !ok {
+		e.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+	status, failure, result := job.status, job.error, job.result
+	e.mu.Unlock()
+	code := http.StatusOK
+	if status == "pending" || status == "running" {
+		code = http.StatusAccepted
+	}
+	writeJSON(w, code, map[string]any{"status": status, "error": failure, "result": result})
+}
+
+func (e *extractor) runExtraction(request extractionRequest) {
+	defer func() { <-e.admitted }()
+	ctx, cancel := context.WithTimeout(context.Background(), extractorParseTimeout)
+	defer cancel()
+	select {
+	case e.parsing <- struct{}{}:
+		defer func() { <-e.parsing }()
+	case <-ctx.Done():
+		e.finishJob(request.id, extractionResult{}, "timeout")
+		return
+	}
+	e.mu.Lock()
+	job, ok := e.jobs[request.id]
+	if !ok {
+		e.mu.Unlock()
+		return
+	}
+	job.status = "running"
+	e.mu.Unlock()
+
+	// Parsing belongs to the service lifetime, so a suspended or closed phone tab cannot cancel it.
+	result, failure := e.extractLink(ctx, request.link)
+	e.finishJob(request.id, result, failure)
+}
+
+func (e *extractor) finishJob(id string, result extractionResult, failure string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	job, ok := e.jobs[id]
+	if !ok {
+		return
+	}
+	job.expires = time.Now().Add(extractorJobLifetime)
+	if failure != "" {
+		job.status = "failed"
+		job.error = failure
+		return
+	}
+	job.status = "complete"
+	job.result = &result
+}
+
+func (e *extractor) extractLink(ctx context.Context, link string) (extractionResult, string) {
 	source, _ := url.Parse(link) // Already validated by IsSupportedShareURL.
+	cacheable := !isShortXiaohongshu(source)
+	if cacheable {
+		if cached, ok := e.cachedExtraction(link, time.Now()); ok {
+			return e.issueResult(link, cached)
+		}
+	}
 	info, err := e.parseShare(ctx, source)
-	if errors.Is(err, errDesktopBusy) {
-		fail(w, 429, "busy")
-		return
-	}
 	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
-		fail(w, 503, "desktop_unavailable")
-		return
+		return extractionResult{}, "desktop_unavailable"
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		fail(w, 504, "upstream timeout")
-		return
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return extractionResult{}, "timeout"
 	}
 	if err != nil || info == nil {
-		fail(w, 502, "media unavailable")
-		return
+		return extractionResult{}, "media_unavailable"
 	}
+	cached, failure := e.cacheExtraction(link, source, info, time.Now())
+	if failure != "" {
+		return extractionResult{}, failure
+	}
+	return e.issueResult(link, cached)
+}
+
+func isShortXiaohongshu(source *url.URL) bool {
+	host := strings.ToLower(source.Hostname())
+	return host == "xhslink.cn" || host == "xhslink.com"
+}
+
+func (e *extractor) cacheExtraction(link string, source *url.URL, info *parser.VideoParseInfo, now time.Time) (cachedExtraction, string) {
 	ticket := downloadTicket{title: info.Title, expires: time.Now().Add(15 * time.Minute),
 		referer: source.Scheme + "://" + source.Host + "/"}
 	if source.Hostname() == "b23.tv" || source.Hostname() == "bilibili.com" || strings.HasSuffix(source.Hostname(), ".bilibili.com") {
@@ -182,13 +386,55 @@ func (e *extractor) extract(w http.ResponseWriter, r *http.Request) {
 		add("live", i+1, img.LivePhotoUrl)
 	}
 	if len(ticket.items) == 0 {
-		fail(w, 502, "no downloadable media")
-		return
+		return cachedExtraction{}, "media_unavailable"
 	}
 	if len(info.Images) == 0 {
 		add("cover", 0, info.CoverUrl)
 	}
+	entry := cachedExtraction{title: info.Title, author: info.Author.Name, referer: ticket.referer,
+		items: ticket.items, expires: now.Add(extractionCacheLife)}
+	if isShortXiaohongshu(source) {
+		return entry, ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for key, cached := range e.cache {
+		if !now.Before(cached.expires) {
+			delete(e.cache, key)
+		}
+	}
+	if len(e.cache) >= extractorJobLimit {
+		oldestLink := ""
+		for key, cached := range e.cache {
+			if oldestLink == "" || cached.expires.Before(e.cache[oldestLink].expires) {
+				oldestLink = key
+			}
+		}
+		delete(e.cache, oldestLink)
+	}
+	e.cache[link] = entry
+	return entry, ""
+}
+
+func (e *extractor) cachedExtraction(link string, now time.Time) (cachedExtraction, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cached, ok := e.cache[link]
+	if !ok || !now.Before(cached.expires) {
+		delete(e.cache, link)
+		return cachedExtraction{}, false
+	}
+	return cached, true
+}
+
+func (e *extractor) issueResult(link string, cached cachedExtraction) (extractionResult, string) {
+	now := time.Now()
+	if !now.Before(cached.expires) {
+		return extractionResult{}, "media_unavailable"
+	}
 	id := rand.Text()
+	ticket := downloadTicket{title: cached.title, expires: now.Add(15 * time.Minute),
+		referer: cached.referer, items: cached.items}
 	e.mu.Lock()
 	if len(e.results) >= 128 {
 		var oldestID string
@@ -208,8 +454,33 @@ func (e *extractor) extract(w http.ResponseWriter, r *http.Request) {
 	})
 	e.results[id] = ticket
 	e.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"id": id, "source": link, "title": info.Title,
-		"author": info.Author.Name, "items": ticket.items})
+	return extractionResult{ID: id, Source: link, Title: cached.title, Author: cached.author, Items: cached.items}, ""
+}
+
+func (e *extractor) expireJobsLocked(now time.Time) {
+	for id, job := range e.jobs {
+		if !job.expires.IsZero() && !now.Before(job.expires) {
+			delete(e.jobs, id)
+		}
+	}
+}
+
+func (e *extractor) makeRoomForJobLocked() {
+	if len(e.jobs) < extractorJobLimit {
+		return
+	}
+	oldestID := ""
+	for id, job := range e.jobs {
+		if job.expires.IsZero() {
+			continue
+		}
+		if oldestID == "" || job.expires.Before(e.jobs[oldestID].expires) {
+			oldestID = id
+		}
+	}
+	if oldestID != "" {
+		delete(e.jobs, oldestID)
+	}
 }
 
 // mediaFormat checks the bytes before promising an attachment, since a CDN can

@@ -79,7 +79,7 @@ AFTERGLOW_HOST=root@服务器IP bash scripts/deploy-setup.sh   # 首次：编译
 AFTERGLOW_HOST=root@服务器IP bash scripts/deploy.sh         # 日常：构建 → 增量同步 → 原子换 dist → 体检
 ```
 
-本仓库自己的发布走 CI：push → GitHub Actions 构建发 Release → 服务器定时自取
+本仓库自己的发布走 CI：push → GitHub Actions 构建静态站点和 Go 服务 → 服务器定时自取
 （[.github/workflows/deploy.yml](.github/workflows/deploy.yml) 顶部有这么设计的原因）。
 
 ### 方式 C：零服务器，一键免费托管

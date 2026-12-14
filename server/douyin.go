@@ -18,7 +18,6 @@ import (
 
 var douyinPostPath = regexp.MustCompile(`^/(?:share/)?(?:video|note|slides)/(\d{1,20})/?$`)
 var desktopSlot = make(chan struct{}, 1)
-var errDesktopBusy = errors.New("desktop extractor busy")
 
 // Open only the official desktop URL constructed from a validated numeric post ID.
 func desktopDouyin(ctx context.Context, share *url.URL) (*parser.VideoParseInfo, error) {
@@ -51,8 +50,8 @@ func desktopDouyin(ctx context.Context, share *url.URL) (*parser.VideoParseInfo,
 	select {
 	case desktopSlot <- struct{}{}:
 		defer func() { <-desktopSlot }()
-	default:
-		return nil, errDesktopBusy
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 	opts := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.Flag("no-sandbox", false))
 	if path := os.Getenv("AFTERGLOW_BROWSER"); path != "" {

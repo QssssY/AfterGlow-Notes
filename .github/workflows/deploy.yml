@@ -8,7 +8,7 @@
 #   1. CI（本文件）：构建 → 产物发布到 GitHub Release（tag 固定 deploy，
 #      产物覆盖）。runner→GitHub 同侧网络，永远秒绿；
 #   2. 服务器：systemd timer 每 5 分钟跑 /opt/afterglow/pull-deploy.sh，
-#      发现 Release 变了就下载换装 —— 链路空闲时几分钟内落地，拥塞时
+#      发现 Release 变了就下载网页与 Go 服务并换装 —— 链路空闲时几分钟内落地，拥塞时
 #      挂着下一轮重试，永不报错刷存在感；
 #   3. 本机：AFTERGLOW_HOST=root@服务器IP bash scripts/deploy.sh（国内线路直连，
 #      30 秒）—— 着急上线或加歌（音乐不进仓库，只有这条路能送）时用。
@@ -50,6 +50,11 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
 
@@ -60,6 +65,10 @@ jobs:
 
       - name: 构建（同源自托管形态）
         run: PUBLIC_API_BASE=same-origin pnpm run build
+
+      - name: 构建 Linux Go 服务
+        working-directory: server
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/afterglow-server .
 
       - name: 打包 dist 与仓库快照
         run: |
@@ -81,11 +90,11 @@ jobs:
         run: |
           SHA=$(git rev-parse --short HEAD)
           gh release delete deploy --yes --cleanup-tag 2>/dev/null || true
-          gh release create deploy /tmp/dist.tgz /tmp/blog.tgz \
+          gh release create deploy /tmp/dist.tgz /tmp/blog.tgz /tmp/afterglow-server \
             --title "自动部署产物 ${SHA}" \
-            --notes "服务器 pull-deploy 定时器自取；本机秒发用 AFTERGLOW_HOST=root@服务器IP bash scripts/deploy.sh" \
+            --notes "包含站点、源码和 Linux Go 服务；服务器 pull-deploy 定时器自取" \
             --prerelease
-          echo "✓ 产物已发布，服务器将在下一个 5 分钟窗口自取"
+          echo "✓ 站点与 Go 服务已发布，服务器将在下一个 5 分钟窗口自取"
 
       - name: 提示部署链路
         run: |
